@@ -191,6 +191,7 @@ async function _chatStatsWrite(db, dailyCount, today, now) {
 const TOKEN_DOC = { collection: "config", doc: "twitchAppToken" };
 const TOKEN_REFRESH_BEFORE_MS = 3 * 24 * 60 * 60 * 1000; // renew with 3 days to spare
 let _tokenWarned = false;
+let _tokenLastValidated = 0;
 
 async function _refreshTwitchAppToken(db) {
   const clientId = process.env.TWITCH_CLIENT_ID;
@@ -203,12 +204,40 @@ async function _refreshTwitchAppToken(db) {
     return;
   }
 
-  // Only mint a new one when the stored token is missing or close to expiry.
+  // Only mint a new one when the stored token is missing, close to expiry,
+  // or no longer valid. The expiry date alone isn't enough: Twitch revokes
+  // every token minted with the old secret the moment the app's client
+  // secret is rotated, and a token minted under a DIFFERENT client id is
+  // rejected by Helix too — both leave a "fresh-looking" token in Firestore
+  // that makes every site request 401 until it's replaced.
   try {
     const cur = await db.collection(TOKEN_DOC.collection).doc(TOKEN_DOC.doc).get();
     if (cur.exists) {
-      const expiresAt = (cur.data() || {}).expires_at || 0;
-      if (expiresAt - Date.now() > TOKEN_REFRESH_BEFORE_MS) return;
+      const data = cur.data() || {};
+      const expiresAt = data.expires_at || 0;
+      if (expiresAt - Date.now() > TOKEN_REFRESH_BEFORE_MS && data.access_token) {
+        // Ask Twitch directly, at most every 30 min so this isn't a request per poll.
+        if (Date.now() - _tokenLastValidated < 30 * 60 * 1000) return;
+        let verdict = "unknown";
+        try {
+          const vr = await fetch("https://id.twitch.tv/oauth2/validate", {
+            headers: { Authorization: "OAuth " + data.access_token },
+          });
+          if (vr.ok) {
+            const vd = await vr.json();
+            verdict = vd.client_id === clientId ? "ok" : "wrong-client";
+          } else if (vr.status === 401) {
+            verdict = "revoked";
+          }
+        } catch (e) { /* network blip — keep what we have rather than churn tokens */ }
+        if (verdict === "ok" || verdict === "unknown") {
+          if (verdict === "ok") _tokenLastValidated = Date.now();
+          return;
+        }
+        console.warn(verdict === "wrong-client"
+          ? "⚠️  [analytics] stored Twitch app token belongs to a different client id than TWITCH_CLIENT_ID — replacing it"
+          : "⚠️  [analytics] stored Twitch app token was revoked (secret rotated?) — replacing it");
+      }
     }
   } catch (e) { /* fall through and mint a fresh one */ }
 
