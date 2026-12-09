@@ -296,6 +296,88 @@ async function _analyticsTick(ctx) {
   await _chatStatsWrite(db, dailyCount, today, now);
 }
 
+// ── Live category recorder ("chapters that never miss") ───────────────────
+// Twitch only serves a VOD's chapters for a limited time, and the site's own
+// browser-side tracker only works while someone happens to have the page open.
+// The bot is connected 24/7, so it records every category change itself, with
+// the real elapsed time since the stream started, straight into the same
+// Firestore collection the site already reads (chapterCache/{YYYY-MM-DD}).
+// Shape matches the site's own "live-tracked" entries:
+//   { games:[{t:secondsSinceStreamStart, label:"Game"}], fetchedAt, source:"live-tracked",
+//     startedAt:<Twitch started_at>, by:"bot" }
+// The site already prefers Twitch's own chapter data over a live-tracked entry
+// when it can still fetch it, so this is the safety net for when it can't.
+const CATEGORY_POLL_MS = 30 * 1000;
+const CHAPTER_COLLECTION = "chapterCache";
+let _cat = null;      // { day, startedAt, games:[], lastGame, skip } for the stream in progress
+let _catBusy = false;
+
+async function _categoryTick(ctx) {
+  if (_catBusy) return;
+  const db = _analyticsDb();
+  if (!db || !ctx.helixGet) return;
+  _catBusy = true;
+  try {
+    let live;
+    try {
+      const sd = await ctx.helixGet(`streams?user_login=${ANALYTICS_CHANNEL}`);
+      live = sd && sd.data && sd.data[0];
+    } catch (e) { return; } // Helix hiccup — keep our state, try again next tick
+    if (!live || (live.type && live.type !== "live")) { _cat = null; return; }
+
+    const startedMs = Date.parse(live.started_at);
+    if (!startedMs) return;
+    const day = new Date(startedMs).toISOString().slice(0, 10); // same day key the site uses
+    const game = live.game_name || "Just Chatting";
+
+    // (Re)start tracking when the process is new, the stream is new, or we dropped state.
+    if (!_cat || _cat.day !== day || _cat.startedAt !== live.started_at) {
+      _cat = { day, startedAt: live.started_at, games: [], lastGame: null, skip: false };
+      try {
+        const snap = await db.collection(CHAPTER_COLLECTION).doc(day).get();
+        if (snap.exists) {
+          const ex = snap.data() || {};
+          if (ex.source && ex.source !== "live-tracked") {
+            // Real Twitch data or a hand-entered fix already exists for this day — never overwrite it.
+            _cat.skip = true;
+          } else if (Array.isArray(ex.games) && ex.games.length && (!ex.startedAt || ex.startedAt === live.started_at)) {
+            // Same stream (bot restarted, or the site's tab tracker wrote first) — carry on from what's there.
+            _cat.games = ex.games.map(g => ({ t: g.t, label: g.label }));
+            _cat.lastGame = _cat.games[_cat.games.length - 1].label;
+          }
+          // else: a different stream earlier the same day — start this one's list fresh.
+        }
+      } catch (e) {
+        console.warn("⚠️  [chapters] couldn't read existing chapter doc, will retry:", e.message);
+        _cat = null;
+        return;
+      }
+    }
+    if (_cat.skip || game === _cat.lastGame) return;
+
+    const elapsed = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
+    // First sighting of this stream: if we caught it near the start, the game has been on since 0:00.
+    // If the bot only noticed it mid-stream, don't pretend to know what came before.
+    const t = _cat.games.length === 0 && elapsed < 10 * 60 ? 0 : elapsed;
+    _cat.games.push({ t, label: game });
+    _cat.lastGame = game;
+
+    await db.collection(CHAPTER_COLLECTION).doc(day).set({
+      games: _cat.games,
+      fetchedAt: Date.now(),
+      source: "live-tracked",
+      startedAt: live.started_at,
+      by: "bot",
+    });
+    console.log(`📼 [chapters] ${day}: "${game}" at ${t}s — saved`);
+  } catch (e) {
+    console.warn("⚠️  [chapters] category record failed:", e.message);
+    _cat = null; // re-read the doc next tick so we never write from a stale list
+  } finally {
+    _catBusy = false;
+  }
+}
+
 let _analyticsStarted = false;
 // Call this once from index.js at startup for the cleanest wiring
 // (e.g. right after your client connects). If that's not touched, handle()
@@ -306,6 +388,9 @@ function startAnalyticsPoller(ctx) {
   _analyticsStarted = true;
   setTimeout(() => _analyticsTick(ctx).catch(() => {}), 15_000);
   setInterval(() => _analyticsTick(ctx).catch(() => {}), ANALYTICS_POLL_MS);
+  // Category changes are recorded on their own, faster clock than the viewer/chat sampling.
+  setTimeout(() => _categoryTick(ctx).catch(() => {}), 20_000);
+  setInterval(() => _categoryTick(ctx).catch(() => {}), CATEGORY_POLL_MS);
 }
 
 function isOwner(tags) {
